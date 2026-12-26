@@ -3,7 +3,7 @@ build-*/
 *.lock
 *.ldb
 parity/
-oracle/
+build/oracle/
 *.mdb
 !tests/**/*.mdb
 !third_party/**/*.mdb
