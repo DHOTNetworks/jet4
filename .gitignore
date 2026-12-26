@@ -1,0 +1,11 @@
+build/
+build-*/
+*.lock
+*.ldb
+parity/
+oracle/
+*.mdb
+!tests/**/*.mdb
+!third_party/**/*.mdb
+__pycache__/
+.DS_Store

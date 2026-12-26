@@ -1,0 +1,24 @@
+#include "jet4/file.h"
+#include "jet4/header.h"
+#include "jet4/page.h"
+#include "jet4/tdef.h"
+#include "jet4/table.h"
+#include <cstdio>
+#include <cstring>
+#include <string>
+using namespace jet4;
+int main(int argc,char**argv){
+    auto data=File::read_all(argv[1]);
+    const Bytes& buf=data.value();
+    auto rp=[&](uint32_t n){ Page p;p.number=n; if((size_t)n*PAGE_SIZE+PAGE_SIZE>buf.size()){p.data.fill(0);return p;} memcpy(p.data.data(),buf.data()+(size_t)n*PAGE_SIZE,PAGE_SIZE); return p; };
+    auto cat=Table::open(2,rp);
+    if(!cat.ok()){fprintf(stderr,"cat open fail\n");return 1;}
+    auto sc=cat.value().scan_rows();
+    if(!sc.ok()){fprintf(stderr,"scan fail\n");return 1;}
+    for(auto& r: sc.value()){
+        std::string name; if(r.values.size()>2&&std::holds_alternative<std::string>(r.values[2])) name=std::get<std::string>(r.values[2]);
+        int type=0; if(r.values.size()>3&&std::holds_alternative<std::int16_t>(r.values[3])) type=std::get<std::int16_t>(r.values[3]);
+        if (name=="T") printf("name=%s type=%d\n",name.c_str(),type);
+    }
+    return 0;
+}

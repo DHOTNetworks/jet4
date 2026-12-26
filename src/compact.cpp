@@ -1,0 +1,104 @@
+#include "jet4/database.h"
+#include "jet4/schema.h"
+#include "jet4/tdef.h"
+#include "jet4/table.h"
+#include "jet4/row.h"
+#include "jet4/types.h"
+#include "jet4/file.h"
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace jet4 {
+
+Status compact_database(const std::string& src, const std::string& dst, const std::string& template_path);
+
+Status Database::compact(const std::string& src, const std::string& dst, const std::string& template_path) {
+    return compact_database(src, dst, template_path);
+}
+
+namespace {
+
+std::string lower_ascii(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+// System tables owned by the template.  Recreating these would duplicate the
+// catalog entry and, worse, replace the template's own writer bookkeeping.
+bool template_owned_table(const std::string& name) {
+    const std::string n = lower_ascii(name);
+    return n == "msysobjects" || n == "msysaces" || n == "msysqueries" ||
+           n == "msysrelationships";
+}
+
+} // anon
+
+Status compact_database(const std::string& src, const std::string& dst, const std::string& template_path) {
+    try {
+    auto db = Database::open(src);
+    if (!db.ok()) return db.status();
+
+    auto cat = db.value().catalog();
+    if (!cat.ok()) return cat.status();
+
+    // Create the destination from the (blank) template.
+    auto ndb = Database::create(dst, template_path);
+    if (!ndb.ok()) return ndb.status();
+    auto tx = ndb.value().begin();
+    if (!tx.ok()) return tx.status();
+
+    // Recreate every user table the source owns.  Access system tables
+    // (MSysNavPane*, MSysAccessObjects, ...) are UI/security bookkeeping owned
+    // by the template; their rows are not part of the data contract and some
+    // carry fixed layouts that are not safe to re-serialise.  The catalog,
+    // relationship, query and ACL metadata is preserved by
+    // copy_catalog_extras() instead.
+    for (const auto& obj : cat.value()) {
+        if (!obj.is_table() || obj.is_system()) continue;
+        if (template_owned_table(obj.name)) continue;
+
+        auto info = db.value().table_info(obj.name);
+        if (!info.ok()) return info.status();
+        if (!info.value().has_value()) {
+            return Status(ErrorCode::NotFound, "table definition missing: " + obj.name);
+        }
+
+        TableDef td = info.value()->def;
+        td.name = obj.name;
+        td.row_count = 0;
+
+        auto src_table = db.value().table(obj.name);
+        if (!src_table.ok()) return src_table.status();
+        auto rows = src_table.value().scan_rows();
+        if (!rows.ok()) return rows.status();
+
+        CatalogMeta meta = catalog_meta_from_object(obj);
+        meta.last_autonumber = td.last_autonumber;
+        auto ct = ndb.value().create_table(td, meta);
+        if (!ct.ok()) return ct.status();
+        for (const auto& row : rows.value()) {
+            auto ir = ct.value().insert(row.values);
+            if (!ir.ok()) return ir.status();
+        }
+    }
+
+    // Preserve properties, relationships, saved queries and ACL rows.
+    auto extras = ndb.value().copy_catalog_extras(db.value());
+    if (!extras.ok()) return extras;
+
+    auto com = tx.value().commit();
+    if (!com.ok()) return com;
+    return Status::Ok();
+
+    } catch (const std::exception& e) {
+        return Status(ErrorCode::InternalError, e.what());
+    } catch (...) {
+        return Status(ErrorCode::InternalError, "unknown exception");
+    }
+}
+
+} // namespace jet4

@@ -1,0 +1,244 @@
+Jet4 parity harness (Phase 0/1/2)
+=================================
+
+Status: green through Phase 2 on the synthetic corpus and on Bahi-Khata
+`Data.001` / `Data.002` (see "Proof" below).
+
+This directory owns the behavioural oracle for the standalone `jet4` engine.
+Jackcess is normative; libmdb is only a cross-check.  Nothing here is part of
+the engine library — the harness drives `jet4_map dump` and a Jackcess dumper.
+
+Quick start
+-----------
+
+    cmake -S jet4 -B jet4/build
+    cmake --build jet4/build -j
+    ctest --test-dir jet4/build --output-on-failure
+
+Run the oracle gate directly (builds the Jackcess classes on first use):
+
+    jet4/tests/run_parity.sh
+
+Real-file references (slower, but still seconds):
+
+    jet4/tests/run_parity.sh --reference Bahi-Khata-Data/Data.001
+    jet4/tests/run_parity.sh --reference Bahi-Khata-Data/Data.002
+
+Exit codes: 0 = parity, 1 = mismatch/corruption, 77 = Java 17 unavailable
+(CTest maps 77 to SKIP).
+
+Layout
+------
+
+    oracle/build.sh            compile third_party/jackcess + oracle tools
+    oracle/CanonicalDump.java  Jackcess side of the canonical TSV
+    oracle/MakeFixtures.java   deterministic Jet4 fixtures
+    oracle/poi-stub/           tiny compile-time stub for optional POI
+    run_parity.py              sort + diff both dumps, corrupt-file checks
+    run_parity.sh              wrapper: build oracle, make fixtures, run
+    test_scan.cpp              Phase 1 scan/cursor/salvage/overflow proof
+
+Generated files live under `jet4/build/` (git-ignored): `oracle/classes`,
+`parity/fixtures`, `parity/out`.
+
+Scan API (Phase 1)
+------------------
+
+`jet4/include/jet4/table.h` exposes the read path that replaces libmdb:
+
+* `Table::scan(ScanOptions, ScanReport*)` materialises a table, and
+  `TableCursor` streams the same rows one at a time for bounded-memory import.
+* `ScanOptions` selects live/deleted rows, overflow following (with a hop cap),
+  stale-map salvage and LVAL collection.
+* `ScanReport` accounts for every slot: `live_rows`, `deleted_rows`,
+  `overflow_followed`, `overflow_broken`, `invalid_slots`, `empty_slots`,
+  `decode_failed`, `owner_mismatch`, `salvage_pages`, plus the first contextual
+  `Status`.
+* `RowView` reads a row by column number or name without building a
+  `map<string, Value>` per row; `Table::column_index` resolves names once.
+* `Database::OpenOptions{read_only, paged, cache_pages}` adds a read-only LRU
+  page cache.  Paged mode is rejected with writers.
+
+Salvage is deliberately restricted to tables whose TDEF row count is non-zero.
+Jet detaches a cleared table's data pages without wiping them, so a TDEF with
+`row_count == 0` can still have matching 0x01 pages.  Jackcess reports zero rows
+for such tables; salvaging those pages would resurrect ghost rows (this
+regressed `Data.002` until the guard was added).  `jet4_map scan` exposes the
+same report:
+
+    jet4_map scan --file Data.002 [--report stats.tsv] [--paged] [--cache-pages N]
+
+Canonical dump format
+---------------------
+
+One line per non-null/null cell:
+
+    <table>\t<column>\t<TYPE>\t<value>
+
+and one row-count line per table:
+
+    <table>\t__rows__\tCOUNT\t<n>
+
+`<TYPE>` is the Jet type label (`BOOLEAN`, `BYTE`, `INT`, `LONG`, `MONEY`,
+`FLOAT`, `DOUBLE`, `SHORT_DATE_TIME`, `BINARY`, `TEXT`, `OLE`, `MEMO`, `GUID`,
+`NUMERIC`, ...).
+
+Value rules (identical on both sides):
+
+    null                 \N
+    text / memo          UTF-8, escaped: \\ \t \n \r; padding preserved
+    binary / ole         0x<lowercase hex>
+    guid                 {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx} lowercase
+    boolean              1 / 0
+    byte                 0..255 (Jet BYTE is unsigned)
+    money                fixed 4 decimal places
+    numeric              BigDecimal-style plain string, column scale
+    float / double       0x<raw IEEE-754 bits>
+    short date           yyyy-MM-ddTHH:mm:ss.SSS (civil date, TZ=UTC)
+    ext date             yyyy-MM-ddTHH:mm:ss.SSS (Jet4 has no 0x14)
+
+The harness runs Java with `TZ=UTC`; the engine formats the OLE double as a
+civil date, so both sides agree regardless of the host timezone.
+
+Comparison is a multiset comparison: both dumps are sorted with `LC_ALL=C`
+and diffed line-for-line, so duplicate rows/cells are significant but row
+order is not.
+
+Fixtures
+--------
+
+`MakeFixtures` writes:
+
+    types.mdb       every Jet4 scalar type; null-only row; zero/empty row;
+                    Unicode/emoji/control characters; boundary values;
+                    multi-page MEMO and OLE
+    matrix.mdb      Phase 2 type matrix: MONEY and NUMERIC at scales 0/4/10,
+                    GUID zero/all-FF/random, binary lengths 0/1/9/17, text with
+                    trailing spaces and surrogate pairs, min/max integers,
+                    float/double boundaries, empty-vs-null strings
+    schema.mdb      primary key, unique, ascending, descending, composite
+                    indexes; autonumber; empty table; deleted rows
+    overflow.mdb    one normal row rewritten as a 0x4000 overflow pointer into
+                    an appended target data page (Jackcess refuses to author
+                    >4060-byte rows, so the layout is synthesized)
+    corrupt-*.mdb   bad signature, bad catalog TDEF, truncated catalog
+
+Corrupt fixtures must return a defined non-zero error and must never crash or
+silently produce an empty dump.
+
+Proof (Phase 0 gate)
+--------------------
+
+    synthetic fixture corpus     0 differing cells
+    Data.001                     0 differing cells, 145 tables
+    Data.002                     0 differing cells, 151 tables, 4,821,391 cells
+    6 engine unit binaries       pass under CTest
+    3 corrupt fixtures           rejected with a specific ErrorCode message
+
+Baseline commit for this gate: `7197042` plus the Phase 0 engine fixes
+(row vectors sized by sparse `column_number`, UTF-16 surrogate pairs, padded
+fixed text, variable fixed-width system columns, strict open checks).
+
+Proof (Phase 1 gate)
+--------------------
+
+`ctest --test-dir jet4/build` runs 8 tests, all green.  `jet4.scan` builds its
+own fixtures from `Data.001` so it does not depend on Java:
+
+    reference scan             145 tables, 172 live rows
+    cursor vs Table::scan      identical page/slot/value vectors for all tables
+    RowView                    by-number and by-name lookups match the row
+    paged read-only            first 8 tables identical to whole-file mode
+    write rejection            paged+writer and read-only begin() rejected
+    deleted rows               erase(Id=2) -> 2 live, 1 diagnostic deleted row
+    corrupt slot               invalid_slots >= 1, healthy rows preserved,
+                               first_error carries page/row context
+    stale owned map            salvage_pages >= 1, both live rows recovered;
+                               salvage_stale_maps=false returns zero rows
+    ghost page guard           TDEF row_count 0 + stale map => zero rows,
+                               salvage_pages == 0 (matches Jackcess)
+    overflow chain             overflow_followed >= 1, row text reassembled
+
+Jackcess parity on the real references (0 differing cells):
+
+    Data.001                     145 tables, 6,979 cells
+    Data.002                     151 tables, 4,821,391 cells
+    synthetic corpus             overflow 2 cells, schema 80, types 75
+
+Streaming benchmark (`jet4_map scan`, `Data.002`, both report files identical):
+
+| Mode | Peak RSS | Wall time |
+|---|---|---|
+| whole-file read-only | 165,642,240 B (158.0 MiB) | 0.20 s |
+| `--paged --cache-pages 256` | 6,848,512 B (6.5 MiB) | 0.19 s |
+
+The cursor plans pages (O(pages)), not rows; peak memory is the page cache plus
+one decoded `Row`, so a table with a million rows does not materialise them.
+
+Baseline commit for this gate: Phase 0 `f2496e6` plus the Phase 1 scan API.
+
+Proof (Phase 2 gate)
+--------------------
+
+`ctest --test-dir jet4/build` runs 11 tests, all green.  Phase 2 adds three:
+
+    jet4.types      95 checks: MONEY formatting at INT64_MIN/MAX, NUMERIC
+                    formatting/comparison with scale alignment and signed zero,
+                    EXT_DATE_TIME encode/decode/format and OLE conversion
+                    (0001-01-01..9999-12-31), collation resolution including
+                    (0,0) -> General Legacy and rejection of Simple/Unicode,
+                    Access-authored text key vectors (General Legacy, General,
+                    General 97, crazy/international-ext and surrogate runs),
+                    per-type index key bytes, and the 510-byte truncation digest
+    jet4.roundtrip  47 checks over four boundary rows: write -> commit -> reopen
+                    -> read -> write into a second database -> read again.
+                    Covers MONEY (INT64_MIN/MAX), NUMERIC at scales 0/4/10,
+                    GUID zero/all-FF/random, binary 0/9/17 bytes, dates,
+                    EXT_DATE_TIME 0001-01-01..9999-12-31, trailing-space text
+                    and surrogate pairs; every decoded value is compared
+                    exactly (bit-exact floats, byte-exact numerics)
+    jet4.indexkeys  267,584 stored index entries from every index in the
+                    Access-authored `V2000/testIndexCodesV2000.mdb`, recomputed
+                    from the pointed-at row and compared byte-for-byte: 0
+                    mismatches, 0 indexes skipped.  This is the exhaustive
+                    proof for text collation, descending columns, GUID byte
+                    order, MONEY/NUMERIC descriptor rules, binary segments
+                    and composite keys.
+
+Jackcess parity on the real references (0 differing cells):
+
+    Data.001                     145 tables, 6,979 cells
+    Data.002                     151 tables, 4,821,391 cells
+    synthetic corpus             overflow 2 cells, schema 80, types 75,
+                                 matrix 68
+
+Collation scope
+---------------
+
+The engine implements exactly the three text orders Jackcess implements:
+
+    General Legacy   sort order 1033, version  0   (Jet4 default)
+    General          sort order 1033, version  1
+    General 97       sort order 1033, version -1
+
+Sort order `0` resolves to the format default (General Legacy).  Any other
+order (for example Simple or Unicode) returns `UnsupportedSortOrder` with the
+table and column attached instead of emitting a key whose ordering cannot be
+guaranteed.  The weight tables are embedded from the Jackcess resources by
+`jet4/tools/gen_collation_tables.py`; no runtime dependency on Jackcess.
+
+Known intentional normalizations
+--------------------------------
+
+* Jackcess exposes Java `byte` as signed for BYTE; the oracle prints 0..255.
+* Jackcess renders GUIDs uppercase; the oracle prints lowercase.
+* Fixed TEXT is padded to its declared width; neither side trims it.
+* NUMERIC magnitude is compared and stored canonically (big-endian 16-byte),
+  so no precision is lost even though the file stores 4-byte LE groups.
+* `EXT_DATE_TIME` is read/written as `{days, seconds, nanos}`.  Jackcess's
+  `Jet4Format` refuses to author the type in a `.mdb`, so its parity is proven
+  by value-layer and round-trip tests rather than a Jackcess fixture.
+* `BIG_BINARY` and `BIG_INT` are ACE-era types and are not emitted in V2000
+  (Jet4) fixtures; the engine still reads and writes them where they appear.
+* Compound OLE (embedded documents) is out of scope here; the POI stub makes
+  any accidental use fail loudly instead of returning wrong bytes.
