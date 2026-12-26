@@ -86,6 +86,37 @@ Status compact_database(const std::string& src, const std::string& dst, const st
         }
     }
 
+    // Recreate Access system tables the template lacks but the source
+    // carries (MSysNavPane*, MSysAccessObjects/XML, ...).  Templates such
+    // as Jackcess's emptyJet4.mdb predate the navigation-pane tables;
+    // omitting them produces a file Microsoft Jet/DAO refuses to open
+    // (error 3033) even though tolerant readers accept it.  Rows are
+    // copied verbatim; NavPane object-id references may be stale after
+    // the rebuild (Access regenerates the navigation pane on open).
+    for (const auto& obj : cat.value()) {
+        if (!obj.is_table() || !obj.is_system()) continue;
+        if (template_owned_table(obj.name)) continue;
+        if (ndb.value().table(obj.name).ok()) continue;
+        auto info = db.value().table_info(obj.name);
+        if (!info.ok()) return info.status();
+        if (!info.value().has_value()) continue;
+        TableDef td = info.value()->def;
+        td.name = obj.name;
+        td.row_count = 0;
+        auto src_table = db.value().table(obj.name);
+        if (!src_table.ok()) continue;
+        auto rows = src_table.value().scan_rows();
+        if (!rows.ok()) continue;
+        CatalogMeta meta = catalog_meta_from_object(obj);
+        meta.last_autonumber = td.last_autonumber;
+        auto ct = ndb.value().create_table(td, meta);
+        if (!ct.ok()) continue; // best effort: never worse than omitting it
+        for (const auto& row : rows.value()) {
+            auto ir = ct.value().insert(row.values);
+            if (!ir.ok()) break;
+        }
+    }
+
     // Preserve properties, relationships, saved queries and ACL rows.
     auto extras = ndb.value().copy_catalog_extras(db.value());
     if (!extras.ok()) return extras;
