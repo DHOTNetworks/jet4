@@ -131,7 +131,10 @@ namespace {
 // Append a usage-map bitmap page (page type 0x05).  The bitmap lives at
 // offset 4 and is zero-filled, i.e. no page is marked.
 std::uint32_t append_bitmap_page(std::vector<Page>& pages) {
-    std::uint32_t n = append_page(pages);
+    // Reuse a freed page when one exists (the allocator zeroes it);
+    // append only at EOF.  Append-only segments stranded every rebuild's
+    // map pages at EOF, defeating compaction's trailing trim.
+    std::uint32_t n = alloc_page(pages);
     pages[n].data[0] = 0x05;
     pages[n].data[1] = 0x01;
     // The segment page itself must be marked USED in the global map:

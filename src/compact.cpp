@@ -1,4 +1,5 @@
 #include "jet4/database.h"
+#include "jet4/allocator.h"
 #include "jet4/schema.h"
 #include "jet4/tdef.h"
 #include "jet4/table.h"
@@ -151,6 +152,21 @@ Status compact_database(const std::string& src, const std::string& dst, const st
     // Preserve properties, relationships, saved queries and ACL rows.
     auto extras = ndb.value().copy_catalog_extras(db.value());
     if (!extras.ok()) return extras;
+
+    // Trim trailing global-free pages so the compacted file actually
+    // shrinks when the template was a full-size cleared clone: rebuilt
+    // tables pack into low pages via the free-pool allocator, leaving
+    // only free pages at EOF.  (Internal pages are vector-indexed, so
+    // this must happen before commit's page-count validation/write.)
+    {
+        GlobalAllocator ga(ndb.value().pages());
+        auto& pages = ndb.value().pages();
+        while (pages.size() > 24) {
+            const std::uint32_t last = static_cast<std::uint32_t>(pages.size() - 1);
+            if (!ga.is_free(last)) break;
+            pages.pop_back();
+        }
+    }
 
     auto com = tx.value().commit();
     if (!com.ok()) return com;
