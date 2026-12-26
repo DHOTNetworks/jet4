@@ -11,6 +11,7 @@
 #include <random>
 #include <vector>
 #include <cstdio>
+#include <cstdlib>
 
 namespace jet4 {
 
@@ -1093,6 +1094,7 @@ Status Table::update(RowId id, const std::vector<Value>& values) {
     // relocate to a fresh deleted-marked slot and point the header at it
     // (Jackcess overflow-on-update layout; the header RowId is stable).
     Status mst;
+    bool same_page_done = false;
     if (!grow) {
         if (new_body.size() == old_final_len) {
             Page& fp = impl->pages[fin.page];
@@ -1102,6 +1104,32 @@ Status Table::update(RowId id, const std::vector<Value>& values) {
             mst = rewrite_page_with_body(impl->pages, fin.page, fin.slot, new_body);
         }
     } else {
+        // Same-page repack first when the final row lives on the header
+        // page (not overflow-headed) and the repacked page still fits:
+        // keeps the row inline-headed (small growths stay in place, as
+        // Access/Jackcess lay them out) instead of always overflowing.
+        // DAO's MSysDb catalog read, in particular, does not follow
+        // overflow pointers and rejects overflow-headed MSysDb rows.
+        if (!fin.overflow_headed && fin.page == id.page) {
+            const Page& hp0 = impl->pages[fin.page];
+            const std::uint16_t nr0 = hp0.num_rows();
+            if (nr0 <= (PAGE_SIZE - 14) / 2 && fin.slot < nr0) {
+                std::size_t total = 14 + 2 * static_cast<std::size_t>(nr0) + new_body.size();
+                bool ok_tot = true;
+                for (std::uint16_t i = 0; i < nr0; ++i) {
+                    if (i == fin.slot || hp0.slot_raw(i) == 0) continue;
+                    const std::uint16_t os = hp0.slot_offset(i);
+                    const std::uint16_t oe = physical_row_end(hp0, i);
+                    if (os >= oe || oe > PAGE_SIZE) { ok_tot = false; break; }
+                    total += oe - os;
+                }
+                if (ok_tot && total <= PAGE_SIZE) {
+                    mst = rewrite_page_with_body(impl->pages, fin.page, fin.slot, new_body);
+                    same_page_done = mst.ok();
+                }
+            }
+        }
+        if (!same_page_done) {
         std::uint32_t target = 0;
         // Same owned-map membership guard as insert: a page freed by
         // clear() (global pool) still carries this table's stale header
@@ -1186,6 +1214,7 @@ Status Table::update(RowId id, const std::vector<Value>& values) {
                 std::memset(hp.data.data() + hstart + 4, 0, hend - (hstart + 4));
             hp.dirty = true;
         }
+        } // if (!same_page_done)
     }
     if (!mst.ok()) return restore_and_fail(mst);
 
@@ -1195,7 +1224,7 @@ Status Table::update(RowId id, const std::vector<Value>& values) {
         Page& hp = impl->pages[id.page];
         std::uint16_t raw = hp.slot_raw(id.row);
         raw = static_cast<std::uint16_t>(raw & ~Page::DELETED_ROW_MASK);
-        if (grow && !fin.overflow_headed) raw = static_cast<std::uint16_t>(raw | Page::OVERFLOW_ROW_MASK);
+        if (grow && !same_page_done && !fin.overflow_headed) raw = static_cast<std::uint16_t>(raw | Page::OVERFLOW_ROW_MASK);
         write_u16_le(hp.data.data() + 14 + 2 * id.row, raw);
         hp.dirty = true;
     }

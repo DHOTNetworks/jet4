@@ -168,7 +168,7 @@ bool snapshot(const std::string& path, SchemaSnapshot& out, std::string& error) 
     std::sort(out.relationships.begin(), out.relationships.end());
 
     for (const auto& o : cat.value()) {
-        if (o.is_table()) continue; // table rows are covered by tables()
+        if (!o.is_relationship()) continue; // table rows are covered by tables()
         out.non_table_objects.push_back(
             std::to_string(o.id) + "|" + o.name + "|" + std::to_string(o.type) + "|" +
             std::to_string(o.parent_id) + "|" + std::to_string(o.flags) + "|" +
@@ -318,7 +318,46 @@ int main(int argc, char** argv) {
 
     const std::string compacted = out_dir + "/schema_compacted.mdb";
     std::remove(compacted.c_str());
-    auto cs = jet4::Database::compact(source, compacted, tmpl);
+    // Generation guard: the Jackcess empty template is an older database
+    // generation than this source; mixing them produces files Jet/DAO
+    // refuses to open, so compact must refuse loudly instead.
+    {
+        auto bad = jet4::Database::compact(source, compacted, tmpl);
+        check(!bad.ok() &&
+                  bad.message().find("generation mismatch") != std::string::npos,
+              "compact rejects mismatched-generation template: " + bad.message());
+        std::remove(compacted.c_str());
+    }
+    // Same-generation template: clone of the source with every user
+    // table dropped (system tables at the source generation).
+    const std::string gentmpl = out_dir + "/schema_gentmpl.mdb";
+    std::remove(gentmpl.c_str());
+    {
+        auto clone = jet4::Database::create(gentmpl, source);
+        check(clone.ok(), "gen template clone: " + clone.status().message());
+        if (clone.ok()) {
+            auto tx = clone.value().begin();
+            check(tx.ok(), "gen template begin");
+            if (tx.ok()) {
+                auto cat = clone.value().catalog();
+                if (cat.ok()) {
+                    for (auto& o : cat.value()) {
+                        if (!o.is_relationship()) continue;
+                        auto st = clone.value().drop_relationship(o.name);
+                        check(st.ok(), "gen template droprel " + o.name + ": " + st.message());
+                    }
+                    for (auto& o : cat.value()) {
+                        if (!o.is_table() || o.is_system()) continue;
+                        auto st = clone.value().drop_table(o.name);
+                        check(st.ok(), "gen template drop " + o.name + ": " + st.message());
+                    }
+                }
+                auto com = tx.value().commit();
+                check(com.ok(), "gen template commit: " + com.message());
+            }
+        }
+    }
+    auto cs = jet4::Database::compact(source, compacted, gentmpl);
     check(cs.ok(), "compact succeeds: " + cs.message());
 
     if (cs.ok()) {
@@ -333,7 +372,7 @@ int main(int argc, char** argv) {
     // ---- repair preserves schema on a healthy source --------------------
     const std::string repaired = out_dir + "/schema_repaired.mdb";
     std::remove(repaired.c_str());
-    auto rs = jet4::Database::repair(source, repaired, tmpl);
+    auto rs = jet4::Database::repair(source, repaired, gentmpl);
     check(rs.ok(), "repair succeeds: " + rs.message());
     if (rs.ok()) {
         auto report = jet4::Validator::validate(repaired, jet4::Check::Full);

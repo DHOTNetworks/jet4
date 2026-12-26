@@ -22,6 +22,7 @@
 #include "jet4/types.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -140,12 +141,20 @@ Status Database::copy_catalog_extras(Database& src) {
     };
 
     // 1. Non-table objects.  Relationship objects are copied here too; their
-    //    rows are handled below.
+    //    rows are handled below.  MSysDb is deliberately NOT refreshed
+    //    here: by the time extras run, the catalog pages are packed with
+    //    recreated-table rows and the update would overflow-relocate the
+    //    MSysDb slot - DAO's catalog read does not follow overflow
+    //    pointers for MSysDb and refuses to open the file (3033).
+    //    compact/repair reject mismatched-generation templates up
+    //    front instead (see compact.cpp), so a kept template MSysDb is
+    //    generation-consistent with the source by construction.
     for (const auto& obj : src_cat.value()) {
         if (obj.is_table()) continue;
         if (obj.name.empty()) continue;
+        if (obj.name == "MSysDb") continue;
         if (exists_by_id(obj)) {
-            // Containers, MSysDb and database property objects already exist in
+            // Containers and database property objects already exist in
             // the template.  Refresh their property blobs from the source.
             auto st = update_catalog_object(obj);
             if (!st.ok()) return st;

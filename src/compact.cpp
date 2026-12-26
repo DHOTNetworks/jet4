@@ -46,10 +46,41 @@ Status compact_database(const std::string& src, const std::string& dst, const st
     if (!cat.ok()) return cat.status();
 
     // Create the destination from the (blank) template.
+    // Generation guard: a template from a different database generation
+    // (MSysDb ProjVer) cannot be mixed with this source - refreshing
+    // MSysDb props from the source makes Jet/DAO refuse to open the
+    // result (3033), while keeping the template's props makes every
+    // recreated table unreadable (3112) because the ACE SIDs belong to
+    // the source workgroup.  Fail loud instead of writing either.
+    {
+        auto tmpl = Database::open(template_path, OpenOptions{true});
+        if (!tmpl.ok()) return tmpl.status();
+        auto projver_of = [](Database& d) -> std::optional<std::int64_t> {
+            auto c = d.catalog();
+            if (!c.ok()) return std::nullopt;
+            for (const auto& o : c.value()) {
+                if (o.name != "MSysDb") continue;
+                auto maps = decode_property_maps(o.lv_prop);
+                if (!maps.ok()) return std::nullopt;
+                return maps.value().default_map().integer("ProjVer");
+            }
+            return std::nullopt;
+        };
+        auto src_pv = projver_of(db.value());
+        auto tmpl_pv = projver_of(tmpl.value());
+        if (src_pv != tmpl_pv) {
+            return Status(ErrorCode::InvalidArgument,
+                "compact template generation mismatch: source ProjVer=" +
+                std::to_string(src_pv.value_or(-1)) + " template ProjVer=" + std::to_string(tmpl_pv.value_or(-1)) +
+                "; use a same-generation blank template (e.g. a cleared clone of a current file)");
+        }
+    }
+
     auto ndb = Database::create(dst, template_path);
     if (!ndb.ok()) return ndb.status();
     auto tx = ndb.value().begin();
     if (!tx.ok()) return tx.status();
+
 
     // Recreate every user table the source owns.  Access system tables
     // (MSysNavPane*, MSysAccessObjects, ...) are UI/security bookkeeping owned

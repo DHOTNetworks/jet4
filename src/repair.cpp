@@ -46,10 +46,37 @@ Status repair_by_rebuild(const std::string& src, const std::string& dst,
     auto cat = db.value().catalog();
     if (!cat.ok()) return cat.status();
 
+    // Same generation guard as compact (see compact.cpp): refuse to
+    // mix a mismatched-generation template into the rebuilt file.
+    {
+        auto tmpl = Database::open(template_path, OpenOptions{true});
+        if (!tmpl.ok()) return tmpl.status();
+        auto projver_of = [](Database& d) -> std::optional<std::int64_t> {
+            auto c = d.catalog();
+            if (!c.ok()) return std::nullopt;
+            for (const auto& o : c.value()) {
+                if (o.name != "MSysDb") continue;
+                auto maps = decode_property_maps(o.lv_prop);
+                if (!maps.ok()) return std::nullopt;
+                return maps.value().default_map().integer("ProjVer");
+            }
+            return std::nullopt;
+        };
+        auto src_pv = projver_of(db.value());
+        auto tmpl_pv = projver_of(tmpl.value());
+        if (src_pv != tmpl_pv) {
+            return Status(ErrorCode::InvalidArgument,
+                "repair template generation mismatch: source ProjVer=" +
+                std::to_string(src_pv.value_or(-1)) + " template ProjVer=" + std::to_string(tmpl_pv.value_or(-1)) +
+                "; use a same-generation blank template");
+        }
+    }
+
     auto ndb = Database::create(dst, template_path);
     if (!ndb.ok()) return ndb.status();
     auto tx = ndb.value().begin();
     if (!tx.ok()) return tx.status();
+
 
     auto lower_ascii = [](const std::string& s) {
         std::string out = s;
