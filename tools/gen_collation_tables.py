@@ -56,14 +56,18 @@ def main() -> None:
             text = text[:-1]
         if not text:
             raise SystemExit(f"empty resource: {filename}")
-        # C++ raw-string delimiters are limited to 16 characters.
-        delim = f"J4T{index}"
-        if f'){delim}"' in text:
-            raise SystemExit(f"delimiter collision in {filename}")
-        # Keep the first table line on the opening-delimiter line so the raw
-        # string does not begin with a stray newline.
-        parts.append(f'const char* const {symbol} = R"{delim}({text}')
-        parts.append(f'){delim}";')
+        raw_bytes = text.encode("ascii") + b"\x00"
+        # Emit as a C byte array instead of a raw string literal so MSVC
+        # (which caps single string literals at 16,380 bytes and concatenated
+        # literals at 65,535 bytes — error C2026) compiles cleanly.
+        parts.append(f"static const unsigned char {symbol}_DATA[] = {{")
+        for i in range(0, len(raw_bytes), 20):
+            chunk = ", ".join(f"0x{b:02x}" for b in raw_bytes[i : i + 20])
+            parts.append(f"    {chunk},")
+        parts.append("};")
+        parts.append(
+            f"const char* const {symbol} = reinterpret_cast<const char*>({symbol}_DATA);"
+        )
         parts.append("")
     parts.append("} // namespace collation_tables")
     parts.append("} // namespace jet4")
