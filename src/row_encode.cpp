@@ -199,7 +199,7 @@ static Result<Bytes> write_long_value(const ColumnDef& col, const Value& v,
             std::uint32_t pno = 0;
             if (last_owned_free_page(pages, *lr, pno)) {
                 Page& pg = pages[pno];
-                if (pg.type() == 0x01 && pg.tdef_page() == 0x4C56414C &&
+                if (pg.type() == 0x01 && pg.tdef_page() == 0x4C41564C &&
                     pg.num_rows() < 255) {
                     int row = append_row(pg, payload);
                     if (row >= 0) {
@@ -221,7 +221,7 @@ static Result<Bytes> write_long_value(const ColumnDef& col, const Value& v,
         Page& pg = pages[pno];
         pg.data[0] = 0x01; pg.data[1] = 0x01;
         write_u16_le(pg.data.data() + 2, 4082);
-        write_u32_le(pg.data.data() + 4, 0x4C56414C); // LVAL
+        write_u32_le(pg.data.data() + 4, 0x4C41564C); // LVAL
         pg.data[12] = 0; pg.data[13] = 0;
         int row = append_row(pg, payload);
         if (row < 0) return Status(ErrorCode::InternalError, "failed to append long value");
@@ -244,7 +244,7 @@ static Result<Bytes> write_long_value(const ColumnDef& col, const Value& v,
         Page& pg = pages[pno];
         pg.data[0] = 0x01; pg.data[1] = 0x01;
         write_u16_le(pg.data.data() + 2, 4082);
-        write_u32_le(pg.data.data() + 4, 0x4C56414C);
+        write_u32_le(pg.data.data() + 4, 0x4C41564C);
         pg.data[12] = 0; pg.data[13] = 0;
         Bytes body(chunk + 4, 0);
         int row = append_row(pg, body);
@@ -616,7 +616,7 @@ Result<Bytes> RowCodec::encode(const TableDef& table, const std::vector<Value>& 
             const std::uint32_t p = (*alloc_list)[i].page;
             if (p < 2 || p >= pages.size()) continue;
             const Page& pg = pages[p];
-            if (pg.type() != 0x01 || pg.tdef_page() != 0x4C56414C) continue;
+            if (pg.type() != 0x01 || pg.tdef_page() != 0x4C41564C) continue;
             (void)usage_map_set(pages, lr->owned_page, lr->owned_row, p, true);
             if (lr->free_page != 0) {
                 bool has_room = pages[p].free_space() >= 32;

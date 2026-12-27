@@ -183,7 +183,7 @@ for p in range(1000, len(blob) // PAGE):
         continue
     tdef = struct.unpack_from("<I", blob, p * PAGE + 4)[0]
     nrows = struct.unpack_from("<H", blob, p * PAGE + 12)[0]
-    if tdef not in (0, 0x4C56414C) and nrows > 10:  # live table data page
+    if tdef not in (0, 0x4C41564C) and nrows > 10:  # live table data page
         blob[p * PAGE:(p + 1) * PAGE] = b"\x00" * PAGE
         print(f"damaged: zeroed live data page {p} tdef={tdef} rows={nrows}")
         break

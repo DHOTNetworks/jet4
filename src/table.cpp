@@ -472,7 +472,7 @@ Status release_encoded_lvals(TableDef& def, std::vector<Page>& pages,
         const std::uint32_t p = it->page;
         if (p < 2 || p >= pages.size()) continue;
         Page& pg = pages[p];
-        if (pg.type() != 0x01 || pg.tdef_page() != 0x4C56414C) continue; // 'LVAL'
+        if (pg.type() != 0x01 || pg.tdef_page() != 0x4C41564C) continue; // 'LVAL'
         pg.data.fill(0);
         pg.dirty = true;
         for (const auto& lr : def.lval_refs) {
