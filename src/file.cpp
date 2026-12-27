@@ -1,12 +1,13 @@
 #include "jet4/file.h"
 #ifdef _WIN32
 #include <windows.h>
-#endif
+#else
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <cerrno>
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,22 @@ namespace {
 // protects read_all/size computations from OOM on crafted sparse files.
 constexpr std::int64_t kMaxDatabaseBytes = 2LL * 1024 * 1024 * 1024;
 
+#ifdef _WIN32
+Status write_all_handle(HANDLE h, const Bytes& data) {
+    std::size_t written = 0;
+    while (written < data.size()) {
+        const std::size_t remaining = data.size() - written;
+        const DWORD chunk = static_cast<DWORD>(remaining > 0x40000000ULL ? 0x40000000ULL : remaining);
+        DWORD didWrite = 0;
+        if (!WriteFile(h, data.data() + written, chunk, &didWrite, nullptr) || didWrite == 0) {
+            return Status(ErrorCode::IoError, "write failed");
+        }
+        written += static_cast<std::size_t>(didWrite);
+    }
+    if (!FlushFileBuffers(h)) return Status(ErrorCode::IoError, "FlushFileBuffers failed");
+    return Status::Ok();
+}
+#else
 Status write_all_fd(int fd, const Bytes& data) {
     std::size_t written = 0;
     while (written < data.size()) {
@@ -31,6 +48,7 @@ Status write_all_fd(int fd, const Bytes& data) {
     if (fsync(fd) != 0) return Status(ErrorCode::IoError, "fsync failed");
     return Status::Ok();
 }
+#endif
 
 bool rename_replace(const std::string& from, const std::string& to) {
 #ifdef _WIN32
@@ -56,6 +74,8 @@ void fsync_parent_dir(const std::string& path) {
         (void)fsync(fd);
         close(fd);
     }
+#else
+    (void)path;
 #endif
 }
 
@@ -77,21 +97,44 @@ Result<Bytes> File::read_all(const std::string& path) {
 }
 
 Status File::write_all(const std::string& path, const Bytes& data) {
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return Status(ErrorCode::IoError, "cannot open file for write: " + path);
+    Status st = write_all_handle(h, data);
+    if (!CloseHandle(h) && st.ok()) st = Status(ErrorCode::IoError, "close failed");
+    return st;
+#else
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return Status(ErrorCode::IoError, "cannot open file for write: " + path);
     Status st = write_all_fd(fd, data);
     close(fd);
     return st;
+#endif
 }
 
 Status File::write_all_atomic(const std::string& path, const Bytes& data) {
     static std::atomic<unsigned long> counter{0};
     const unsigned long seq = counter.fetch_add(1);
-#ifndef _WIN32
-    const long pid = static_cast<long>(getpid());
-#else
+#ifdef _WIN32
     const long pid = static_cast<long>(GetCurrentProcessId());
-#endif
+    std::string tmp;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 16 && h == INVALID_HANDLE_VALUE; ++attempt) {
+        char suffix[64];
+        std::snprintf(suffix, sizeof(suffix), ".tmp.%ld.%lu.%d", pid,
+                      seq + static_cast<unsigned long>(attempt), attempt);
+        tmp = path + suffix;
+        h = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (h == INVALID_HANDLE_VALUE)
+        return Status(ErrorCode::IoError, "cannot create temp file for: " + path);
+    Status st = write_all_handle(h, data);
+    if (!CloseHandle(h) && st.ok()) st = Status(ErrorCode::IoError, "close failed");
+#else
+    const long pid = static_cast<long>(getpid());
     std::string tmp;
     int fd = -1;
     for (int attempt = 0; attempt < 16 && fd < 0; ++attempt) {
@@ -109,6 +152,7 @@ Status File::write_all_atomic(const std::string& path, const Bytes& data) {
     if (fd < 0) return Status(ErrorCode::IoError, "cannot create temp file for: " + path);
     Status st = write_all_fd(fd, data);
     if (close(fd) != 0 && st.ok()) st = Status(ErrorCode::IoError, "close failed");
+#endif
     if (!st.ok()) {
         (void)std::remove(tmp.c_str());
         return st;
